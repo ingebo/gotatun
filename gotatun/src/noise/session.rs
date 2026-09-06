@@ -21,6 +21,13 @@ use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use zerocopy::FromBytes;
 
+/// The maximum number of transport data messages that may be sent or received under a single
+/// session key, per section 6.2 of the [whitepaper](https://www.wireguard.com/papers/wireguard.pdf)
+/// (`Reject-After-Messages = 2^64 - 2^13 - 1`).
+/// Refusing to use a counter at or beyond this value guarantees the 64-bit AEAD nonce can never
+/// wrap and reuse a nonce with the same key.
+pub(super) const REJECT_AFTER_MESSAGES: u64 = u64::MAX - (1 << 13);
+
 pub struct Session {
     pub(crate) receiving_index: Index,
     sending_index: u32,
@@ -42,7 +49,10 @@ impl std::fmt::Debug for Session {
 
 // Receiving buffer constants
 const WORD_SIZE: u64 = 64;
-const N_WORDS: u64 = 1024; // 64*1024 = 65536 packets; covers ~1.5s at 43k pps for multipath reordering
+// Fiber can deliver tens of thousands of packets while a mobile path is delayed.
+// Retain 65,536 counters so those late packets can still authenticate. Duplicate
+// counters are rejected exactly as in upstream's smaller, 8,192-packet window.
+const N_WORDS: u64 = 1024;
 const N_BITS: u64 = WORD_SIZE * N_WORDS;
 
 #[derive(Debug, Clone)]
@@ -57,6 +67,7 @@ struct ReceivingKeyCounterValidator {
 
 impl Default for ReceivingKeyCounterValidator {
     fn default() -> Self {
+        // `derive(Default)` only covers arrays up to length 32, so implement it by hand.
         Self {
             next: 0,
             receive_cnt: 0,
@@ -106,7 +117,7 @@ impl ReceivingKeyCounterValidator {
             // As long as the counter is growing no replay took place for sure
             return Ok(());
         }
-        if counter + N_BITS < self.next {
+        if self.next.saturating_sub(counter) > N_BITS {
             // Drop if too far back
             return Err(WireGuardError::InvalidCounter);
         }
@@ -121,7 +132,7 @@ impl ReceivingKeyCounterValidator {
     /// decryption something changed)
     #[inline(always)]
     fn mark_did_receive(&mut self, counter: u64) -> Result<(), WireGuardError> {
-        if counter + N_BITS < self.next {
+        if self.next.saturating_sub(counter) > N_BITS {
             // Drop if too far back
             return Err(WireGuardError::InvalidCounter);
         }
@@ -205,8 +216,24 @@ impl Session {
         ret
     }
 
+    /// Test-only: fast-forward the sending counter so the `REJECT_AFTER_MESSAGES` limit can be
+    /// exercised without actually sending billions of packets.
+    #[cfg(test)]
+    pub(super) fn set_sending_key_counter(&self, value: u64) {
+        self.sending_key_counter.store(value, Ordering::Relaxed);
+    }
+
     /// Encapsulate `packet` into a [`WgData`].
-    pub(super) fn format_packet_data(&self, packet: Packet) -> Packet<WgData> {
+    ///
+    /// Returns `Err(packet)` (the original, un-encapsulated packet) once the sending counter has
+    /// reached `REJECT_AFTER_MESSAGES`: the session must then be replaced by a fresh handshake
+    /// before more transport data can be sent, so the AEAD nonce can never wrap.
+    pub(super) fn format_packet_data(&self, packet: Packet) -> Result<Packet<WgData>, Packet> {
+        // Check before incrementing so an exhausted counter is never advanced (and thus can never
+        // wrap back around to a previously used value).
+        if self.sending_key_counter.load(Ordering::Relaxed) >= REJECT_AFTER_MESSAGES {
+            return Err(packet);
+        }
         let sending_key_counter = self.sending_key_counter.fetch_add(1, Ordering::Relaxed);
 
         let len = WgData::OVERHEAD + packet.len();
@@ -250,7 +277,7 @@ impl Session {
             unreachable!("is a wireguard data packet");
         };
 
-        packet
+        Ok(packet)
     }
 
     /// Decapsulate `packet` and return the decrypted data.
@@ -263,6 +290,10 @@ impl Session {
         }
 
         let counter = packet.header.counter.get();
+
+        if counter >= REJECT_AFTER_MESSAGES {
+            return Err(WireGuardError::ConnectionExpired);
+        }
 
         // Don't reuse counters, in case this is a replay attack we want to quickly check the
         // counter without running expensive decryption
@@ -303,6 +334,48 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::noise::index_table::IndexTable;
+
+    /// Build a `Session` with throwaway keys and a real receiving index.
+    fn test_session() -> Session {
+        let table: IndexTable = IndexTable::from_os_rng();
+        Session::new(table.new_index(), 0, [0u8; 32], [0u8; 32])
+    }
+
+    /// Craft a (cryptographically invalid) `WgData` packet with a chosen receiver index and
+    /// counter, for exercising the receive-path checks that run before decryption.
+    fn make_data_packet(receiver_idx: u32, counter: u64) -> Packet<WgData> {
+        let mut buf = Packet::from_bytes(BytesMut::zeroed(WgData::OVERHEAD));
+        let data = WgData::mut_from_bytes(buf.buf_mut()).expect("buffer is WgData::OVERHEAD");
+        data.header = WgDataHeader::new()
+            .with_receiver_idx(receiver_idx)
+            .with_counter(counter);
+        let WgKind::Data(packet) = buf.try_into_wg().expect("is a wireguard packet") else {
+            unreachable!("is a wireguard data packet");
+        };
+        packet
+    }
+
+    /// The receive path must reject a counter at/beyond REJECT_AFTER_MESSAGES before decryption,
+    /// while a counter just below the limit is allowed past that check (and fails later at AEAD).
+    #[test]
+    fn test_receive_rejects_counter_at_reject_after_messages() {
+        let session = test_session();
+        let recv_idx = session.receiving_index.value();
+
+        let over_limit = make_data_packet(recv_idx, REJECT_AFTER_MESSAGES);
+        assert!(matches!(
+            session.receive_packet_data(over_limit),
+            Err(WireGuardError::ConnectionExpired)
+        ));
+
+        let in_limit = make_data_packet(recv_idx, REJECT_AFTER_MESSAGES - 1);
+        assert!(matches!(
+            session.receive_packet_data(in_limit),
+            Err(WireGuardError::InvalidAeadTag)
+        ));
+    }
+
     #[test]
     fn test_replay_counter() {
         let mut c: ReceivingKeyCounterValidator = Default::default();
@@ -351,5 +424,36 @@ mod tests {
         assert!(c.mark_did_receive(N_BITS * 3 + 70).is_err());
         assert!(c.mark_did_receive(N_BITS * 3 + 71).is_err());
         assert!(c.mark_did_receive(N_BITS * 3 + 72).is_err());
+    }
+
+    #[test]
+    fn multipath_window_accepts_delayed_packets_but_rejects_replays() {
+        let mut counters = ReceivingKeyCounterValidator::default();
+        // A phone packet can lag far behind fiber without being a replay.
+        assert!(counters.mark_did_receive(50_000).is_ok());
+        assert!(counters.mark_did_receive(1).is_ok());
+        assert!(matches!(
+            counters.will_accept(1),
+            Err(WireGuardError::DuplicateCounter)
+        ));
+        assert!(counters.mark_did_receive(1).is_err());
+        // Moving beyond the retained history must still reject old counters.
+        assert!(counters.mark_did_receive(70_000).is_ok());
+        assert!(matches!(
+            counters.will_accept(2),
+            Err(WireGuardError::InvalidCounter)
+        ));
+    }
+
+    #[test]
+    fn multipath_window_does_not_overflow_near_the_session_counter_limit() {
+        let mut counters = ReceivingKeyCounterValidator::default();
+        let latest = REJECT_AFTER_MESSAGES - 1;
+        assert!(counters.mark_did_receive(latest).is_ok());
+        assert!(counters.will_accept(latest - 1).is_ok());
+        assert!(counters.mark_did_receive(latest - 1).is_ok());
+        assert!(counters.will_accept(latest - 1).is_err());
+        assert!(counters.will_accept(latest - N_BITS).is_err());
+        assert!(counters.mark_did_receive(latest - N_BITS).is_err());
     }
 }

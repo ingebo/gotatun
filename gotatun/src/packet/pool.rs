@@ -41,6 +41,15 @@ impl<const N: usize> PacketBufPool<N> {
         }
     }
 
+    /// Create an empty [`PacketBufPool`] with space for at least `capacity` returned buffers.
+    #[cfg(feature = "device")]
+    pub(crate) fn new_lazy(capacity: usize) -> Self {
+        Self {
+            queue: Arc::new(Mutex::new(VecDeque::with_capacity(capacity))),
+            capacity,
+        }
+    }
+
     /// Get the configured capacity of this pool.
     pub fn capacity(&self) -> usize {
         self.capacity
@@ -131,7 +140,47 @@ impl Drop for ReturnToPool {
 mod tests {
     use std::{hint::black_box, thread};
 
+    #[cfg(feature = "device")]
+    use std::sync::{Arc, Barrier};
+
     use super::PacketBufPool;
+
+    /// Growing a packet's buffer beyond the pool's `N` (e.g. via `extend_from_slice`)
+    /// reallocates the data away from the shared allocation. Tests that the pool stays healthy
+    /// The original `N`-sized buffer is recycled via the start pointer and the pool keeps
+    /// handing out usable buffers.
+    #[test]
+    fn packet_grow_beyond_capacity() {
+        const N: usize = 4096;
+        let pool = PacketBufPool::<N>::new(1);
+
+        // Record the address of the pool's single pre-allocated buffer.
+        let buffer_ptr = {
+            let packet = pool.get();
+            let ptr = packet.as_ptr();
+            drop(packet);
+            ptr
+        };
+
+        for _ in 0..10 {
+            // The pool must hand back the original N buffer - recycled after the
+            // previous iteration grew (and so detached) its data - not a fresh one.
+            let mut packet = pool.get();
+            assert_eq!(
+                packet.as_ptr(),
+                buffer_ptr,
+                "the original N buffer must be recycled into the pool after a grow"
+            );
+            assert_eq!(packet.len(), N);
+
+            // Grow well past N; this reallocates the data onto a fresh, larger buffer,
+            // detaching it from the pooled allocation.
+            packet.buf_mut().clear();
+            packet.buf_mut().extend_from_slice(&vec![0x55u8; N * 4]);
+            assert_eq!(packet.len(), N * 4);
+            assert_ne!(packet.as_ptr(), buffer_ptr, "growing must reallocate");
+        }
+    }
 
     /// Test pre-allocation semantics of [PacketBufPool].
     #[test]
@@ -152,6 +201,50 @@ mod tests {
             pool.re_use().is_none(),
             "pool is empty and a new packet must be allocated"
         );
+    }
+
+    /// Test demand-driven allocation and recycle semantics of [PacketBufPool].
+    #[cfg(feature = "device")]
+    #[test]
+    fn pool_lazy_allocation_and_recycle() {
+        const N: usize = 1024;
+        let pool = PacketBufPool::<N>::new_lazy(1);
+
+        assert!(pool.re_use().is_none(), "lazy pool must start empty");
+
+        let packet = pool.get();
+        let buffer_ptr = packet.as_ptr();
+        assert_eq!(packet.len(), N);
+        assert!(packet.iter().all(|byte| *byte == 0));
+        drop(packet);
+
+        let recycled = pool.re_use().expect("returned buffer must be retained");
+        assert_eq!(recycled.as_ptr(), buffer_ptr);
+    }
+
+    /// Test that concurrent allocations do not grow lazy pool retention beyond its capacity.
+    #[cfg(feature = "device")]
+    #[test]
+    fn lazy_pool_retention_is_bounded() {
+        const CAPACITY: usize = 4;
+        const CONCURRENT_PACKETS: usize = CAPACITY * 2;
+
+        let pool = PacketBufPool::<1024>::new_lazy(CAPACITY);
+        let barrier = Arc::new(Barrier::new(CONCURRENT_PACKETS));
+
+        thread::scope(|scope| {
+            for _ in 0..CONCURRENT_PACKETS {
+                let pool = pool.clone();
+                let barrier = Arc::clone(&barrier);
+                scope.spawn(move || {
+                    let packet = pool.get();
+                    barrier.wait();
+                    drop(packet);
+                });
+            }
+        });
+
+        assert_eq!(pool.queue.lock().unwrap().len(), CAPACITY);
     }
 
     /// Test buffer recycle semantics of [PacketBufPool].

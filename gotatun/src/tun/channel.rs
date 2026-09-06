@@ -38,10 +38,7 @@ pub struct TunChannelTx {
     pub(crate) tun_tx_v4: mpsc::Sender<Packet<Ipv4<Udp>>>,
     pub(crate) tun_tx_v6: mpsc::Sender<Packet<Ipv6<Udp>>>,
 
-    /// A map of fragments, keyed by a tuple of (identification, source IP, destination IP).
-    /// The value is a `BTreeMap` of fragment offsets to the corresponding fragments.
-    /// The `BTreeMap` is used to ensure that fragments are kept in order, even if they arrive out
-    /// of order. This is used to efficiently check if all fragments have been received.
+    /// Fragmented IPv4 packets waiting to be reassembled.
     pub(crate) fragments_v4: Ipv4Fragments,
     // TODO: Ipv6 fragments?
 }
@@ -51,7 +48,7 @@ impl IpSend for TunChannelTx {
         let ip_packet = match packet.try_into_ipvx() {
             Ok(p) => p,
             Err(e) => {
-                log::trace!("Invalid IP packet: {e:?}");
+                tracing::trace!("Invalid IP packet: {e:?}");
                 return Ok(());
             }
         };
@@ -72,9 +69,9 @@ impl IpSend for TunChannelTx {
                         self.tun_tx_v4
                             .send(udp_packet)
                             .await
-                            .expect("receiver exists");
+                            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
                     }
-                    Err(e) => log::trace!("Invalid UDP packet: {e:?}"),
+                    Err(e) => tracing::trace!("Invalid UDP packet: {e:?}"),
                 }
             }
             Either::Right(ipv6) => match ipv6.try_into_udp() {
@@ -82,9 +79,9 @@ impl IpSend for TunChannelTx {
                     self.tun_tx_v6
                         .send(udp_packet)
                         .await
-                        .expect("receiver exists");
+                        .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
                 }
-                Err(e) => log::trace!("Invalid UDP packet: {e:?}"),
+                Err(e) => tracing::trace!("Invalid UDP packet: {e:?}"),
             },
         }
 
@@ -119,16 +116,17 @@ impl IpRecv for TunChannelRx {
 mod fragmentation {
     use zerocopy::{FromBytes, FromZeros};
 
-    use crate::packet::{Decoder, Ipv4Decoder, Ipv4Header};
+    use crate::packet::{Decoder, IpNextProtocol, Ipv4Decoder, Ipv4Header};
     use std::{collections::VecDeque, net::Ipv4Addr};
 
     use crate::packet::{Ipv4, Packet};
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct FragmentId {
         identification: u16,
         source_ip: Ipv4Addr,
         destination_ip: Ipv4Addr,
+        protocol: IpNextProtocol,
     }
 
     // TODO: Switch to a total memory limit
@@ -147,7 +145,8 @@ mod fragmentation {
         // The `VecDeque` is holds the fragments for each unique packet being assembled.
         // It is also a FIFO queue, so that the oldest fragments are dropped when the maximum
         // number of fragments is reached. The inner `Vec` is used to store the fragments.
-        // INVARIANT: The inner `Vec` must always be sorted by fragment_offset
+        // INVARIANT: The inner `Vec` must always be sorted by fragment_offset, and only its
+        // last fragment may have the more-fragments flag unset.
         fragments: VecDeque<(FragmentId, Vec<Packet<Ipv4>>)>,
     }
 
@@ -183,12 +182,12 @@ mod fragmentation {
             debug_assert!(more_fragments || fragment_offset != 0);
 
             // All fragments except the last must have a length that is a multiple of 8
-            // bytes, and the last fragment must not exceed the maximum IPv4 length.
+            // bytes, and the reassembled packet must not exceed the maximum IPv4 length.
             let fragment_len = ipv4_packet.payload.len();
             if (more_fragments && fragment_len % 8 != 0)
-                || fragment_len + fragment_offset as usize * 8 > Ipv4::MAX_LEN
+                || fragment_len + usize::from(fragment_offset) * 8 > Ipv4::MAX_LEN - Ipv4Header::LEN
             {
-                log::trace!(
+                tracing::trace!(
                     "Invalid fragment size: {fragment_len} or fragment offset: {fragment_offset}, dropping"
                 );
                 return None;
@@ -200,7 +199,7 @@ mod fragmentation {
                 if fragment_map.len() >= MAX_CONCURRENT_FRAGS {
                     let (dropped_id, _) =
                         fragment_map.pop_front().expect("Fragment map is not empty");
-                    log::trace!(
+                    tracing::trace!(
                         "Fragment map at full capacity {MAX_CONCURRENT_FRAGS}, dropping oldest fragment with ID {dropped_id:?} to make space"
                     );
                     // TODO: send "Fragment Reassembly Timeout" ICMP message, per RFC792
@@ -218,11 +217,26 @@ mod fragmentation {
             let Err(i) =
                 fragments.binary_search_by_key(&fragment_offset, |f| f.header.fragment_offset())
             else {
-                log::trace!(
+                tracing::trace!(
                     "Fragment with offset {fragment_offset} already existed for for ID {id:?} and was dropped"
                 );
                 return None;
             };
+
+            if let Some(prev_i) = i.checked_sub(1)
+                && !fragments[prev_i].header.more_fragments()
+            {
+                tracing::trace!(
+                    "Fragment with offset {fragment_offset} follows a terminal fragment for ID {id:?}, dropping",
+                );
+                return None;
+            }
+            if !more_fragments && fragments.get(i).is_some() {
+                tracing::trace!(
+                    "Terminal fragment with offset {fragment_offset} precedes another fragment for ID {id:?}, dropping",
+                );
+                return None;
+            }
 
             // Check if the new fragment overlaps with existing fragments.
             // Note that the fragments are sorted by fragment_offset, so we only need to check
@@ -232,7 +246,7 @@ mod fragmentation {
                 && let prev_frag_len = &fragments[prev_i].payload.len()
                 && prev_frag_offset + (prev_frag_len / 8) as u16 > fragment_offset
             {
-                log::trace!(
+                tracing::trace!(
                     "Fragment with offset {fragment_offset} overlaps with existing fragment with offset {prev_frag_offset} and length {prev_frag_len} for ID {id:?}, dropping",
                 );
                 return None;
@@ -241,7 +255,7 @@ mod fragmentation {
                 && let next_frag_offset = next_frag.header.fragment_offset()
                 && fragment_offset + (fragment_len / 8) as u16 > next_frag_offset
             {
-                log::trace!(
+                tracing::trace!(
                     "Fragment with offset {fragment_offset} and length {fragment_len} overlaps with existing fragment with offset {next_frag_offset} for ID {id:?}, dropping",
                 );
                 return None;
@@ -325,6 +339,7 @@ mod fragmentation {
             identification: ipv4_packet.header.identification.get(),
             source_ip: ipv4_packet.header.source(),
             destination_ip: ipv4_packet.header.destination(),
+            protocol: ipv4_packet.header.next_protocol(),
         }
     }
 
@@ -347,14 +362,34 @@ mod fragmentation {
             more_fragments: bool,
             payload: &[u8],
         ) -> Packet<Ipv4> {
-            // Build a minimal UDP payload
+            make_ip_fragment_with_protocol(
+                identification,
+                source_ip,
+                destination_ip,
+                IpNextProtocol::Udp,
+                offset,
+                more_fragments,
+                payload,
+            )
+        }
+
+        fn make_ip_fragment_with_protocol(
+            identification: u16,
+            source_ip: Ipv4Addr,
+            destination_ip: Ipv4Addr,
+            protocol: IpNextProtocol,
+            offset: u16,
+            more_fragments: bool,
+            payload: &[u8],
+        ) -> Packet<Ipv4> {
+            // Build a minimal IP fragment
             let total_len = Ipv4Header::LEN + payload.len();
             let mut buf = BytesMut::zeroed(total_len);
             let ipv4 = Ipv4::<[u8]>::mut_from_bytes(&mut buf).unwrap();
             ipv4.header = Ipv4Header::new_for_length(
                 source_ip,
                 destination_ip,
-                IpNextProtocol::Udp,
+                protocol,
                 payload.len() as u16,
             );
             ipv4.header.identification = identification.into();
@@ -368,6 +403,68 @@ mod fragmentation {
                 .try_into_ipvx()
                 .unwrap()
                 .unwrap_left()
+        }
+
+        #[test]
+        fn test_fragments_with_different_protocols_are_reassembled_separately() {
+            let mut fragments = Ipv4Fragments::default();
+            let src = Ipv4Addr::new(192, 0, 2, 1);
+            let dst = Ipv4Addr::new(192, 0, 2, 2);
+            let id = 42;
+
+            let udp_first = make_ip_fragment_with_protocol(
+                id,
+                src,
+                dst,
+                IpNextProtocol::Udp,
+                0,
+                true,
+                b"UDP_____",
+            );
+            let udp_last = make_ip_fragment_with_protocol(
+                id,
+                src,
+                dst,
+                IpNextProtocol::Udp,
+                1,
+                false,
+                b"payload",
+            );
+            let tcp_first = make_ip_fragment_with_protocol(
+                id,
+                src,
+                dst,
+                IpNextProtocol::Tcp,
+                0,
+                true,
+                b"TCP_____",
+            );
+            let tcp_last = make_ip_fragment_with_protocol(
+                id,
+                src,
+                dst,
+                IpNextProtocol::Tcp,
+                1,
+                false,
+                b"payload",
+            );
+
+            assert!(fragments.assemble_ipv4_fragment(udp_first).is_none());
+            assert!(fragments.assemble_ipv4_fragment(tcp_first).is_none());
+            assert_eq!(fragments.incomplete_packet_count(), 2);
+
+            let udp = fragments
+                .assemble_ipv4_fragment(udp_last)
+                .expect("UDP fragments should reassemble");
+            assert_eq!(udp.header.next_protocol(), IpNextProtocol::Udp);
+            assert_eq!(udp.payload, *b"UDP_____payload");
+
+            let tcp = fragments
+                .assemble_ipv4_fragment(tcp_last)
+                .expect("TCP fragments should reassemble");
+            assert_eq!(tcp.header.next_protocol(), IpNextProtocol::Tcp);
+            assert_eq!(tcp.payload, *b"TCP_____payload");
+            assert_eq!(fragments.incomplete_packet_count(), 0);
         }
 
         fn make_udp_bytes(payload: &[u8]) -> BytesMut {
@@ -435,7 +532,7 @@ mod fragmentation {
                 *count += 1;
                 if let Some(ip_packet) = res {
                     let udp_packet = ip_packet.try_into_udp().unwrap();
-                    log::debug!(
+                    tracing::debug!(
                         "Reassembled UDP payload (ascii): {:?}",
                         String::from_utf8_lossy(&udp_packet.payload.payload)
                     );
@@ -489,7 +586,7 @@ mod fragmentation {
                 count += 1;
                 if let Some(ip_packet) = res {
                     let udp_packet = ip_packet.try_into_udp().unwrap();
-                    log::debug!(
+                    tracing::debug!(
                         "Reassembled UDP payload (ascii): {:?}",
                         String::from_utf8_lossy(&udp_packet.payload.payload)
                     );
@@ -508,6 +605,41 @@ mod fragmentation {
                 0,
                 "All fragments should be processed"
             );
+        }
+
+        #[test]
+        fn test_reassembled_ipv4_packet_length_limit() {
+            const FRAGMENT_PAYLOAD_LEN: usize = 1480;
+
+            let mut fragments = Ipv4Fragments::default();
+            let src = Ipv4Addr::new(192, 0, 2, 1);
+            let dst = Ipv4Addr::new(192, 0, 2, 2);
+            let max_payload_len = Ipv4::MAX_LEN - Ipv4Header::LEN;
+            let fragment_payload = vec![0; FRAGMENT_PAYLOAD_LEN];
+            let full_fragment_count = max_payload_len / FRAGMENT_PAYLOAD_LEN;
+            let last_offset =
+                u16::try_from(full_fragment_count * FRAGMENT_PAYLOAD_LEN / 8).unwrap();
+            let insert_full_fragments = |fragments: &mut Ipv4Fragments, id| {
+                for i in 0..full_fragment_count {
+                    let offset = u16::try_from(i * FRAGMENT_PAYLOAD_LEN / 8).unwrap();
+                    let fragment = make_ip_fragment(id, src, dst, offset, true, &fragment_payload);
+                    assert!(fragments.assemble_ipv4_fragment(fragment).is_none());
+                }
+            };
+
+            insert_full_fragments(&mut fragments, 42);
+            let last_payload = vec![0; max_payload_len % FRAGMENT_PAYLOAD_LEN];
+            let last = make_ip_fragment(42, src, dst, last_offset, false, &last_payload);
+            let packet = fragments
+                .assemble_ipv4_fragment(last)
+                .expect("Maximum-size IPv4 packet should be reassembled");
+            assert_eq!(packet.as_bytes().len(), Ipv4::MAX_LEN);
+
+            insert_full_fragments(&mut fragments, 43);
+            let oversized_last_payload = vec![0; last_payload.len() + 1];
+            let oversized_last =
+                make_ip_fragment(43, src, dst, last_offset, false, &oversized_last_payload);
+            assert!(fragments.assemble_ipv4_fragment(oversized_last).is_none());
         }
 
         #[test]
@@ -604,6 +736,46 @@ mod fragmentation {
                     "First fragment should be dropped because it overlaps with the second"
                 );
             }
+        }
+
+        #[test]
+        fn test_fragment_after_terminal_fragment_is_dropped() {
+            let mut fragments = Ipv4Fragments::default();
+            let src = Ipv4Addr::new(192, 0, 2, 1);
+            let dst = Ipv4Addr::new(192, 0, 2, 2);
+            let id = 42;
+
+            let terminal = make_ip_fragment(id, src, dst, 1, false, b"terminal");
+            let conflicting = make_ip_fragment(id, src, dst, 2, false, b"conflict");
+            let first = make_ip_fragment(id, src, dst, 0, true, b"first___");
+
+            assert!(fragments.assemble_ipv4_fragment(terminal).is_none());
+            assert!(fragments.assemble_ipv4_fragment(conflicting).is_none());
+
+            let packet = fragments
+                .assemble_ipv4_fragment(first)
+                .expect("fragments up to the first terminal fragment should reassemble");
+            assert_eq!(packet.payload, *b"first___terminal");
+        }
+
+        #[test]
+        fn test_terminal_fragment_before_buffered_fragment_is_dropped() {
+            let mut fragments = Ipv4Fragments::default();
+            let src = Ipv4Addr::new(192, 0, 2, 1);
+            let dst = Ipv4Addr::new(192, 0, 2, 2);
+            let id = 42;
+
+            let later = make_ip_fragment(id, src, dst, 2, false, b"later___");
+            let conflicting_terminal = make_ip_fragment(id, src, dst, 1, false, b"terminal");
+            let first = make_ip_fragment(id, src, dst, 0, true, b"first___");
+
+            assert!(fragments.assemble_ipv4_fragment(later).is_none());
+            assert!(
+                fragments
+                    .assemble_ipv4_fragment(conflicting_terminal)
+                    .is_none()
+            );
+            assert!(fragments.assemble_ipv4_fragment(first).is_none());
         }
     }
 }

@@ -8,6 +8,116 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 
+## [0.9.2] - 2026-08-31
+### Fixed
+#### Windows
+- Allow the `device` feature to build without the `tun` feature.
+
+
+## [0.9.1] - 2026-08-27
+### Fixed
+- Reject IPv4 fragment sets containing data beyond a terminal fragment.
+- Reject duplicate peer public keys in device builders, batch additions, and UAPI requests.
+#### Windows
+- Identify fatal `wintun-bindings` errors for TUN read/write.
+
+
+## [0.8.2] - 2026-08-26
+### Fixed
+#### Windows
+- Identify fatal `wintun-bindings` errors for TUN read/write.
+
+
+## [0.9.0] - 2026-08-18
+### Added
+- Add `PacketBufPool::new_lazy`, which creates a packet pool without initializing any
+  buffers. New packet buffers will be allocated lazily as required when
+  `PacketBufPool::get` is called.
+
+### Changed
+- Hide native UDP socket impls behind new `socket` feature.
+- Merge `UdpTransportFactory::SendV4` and `SendV6` into `UdpTransportFactory::Send`
+- Merge `UdpTransportFactory::RecvV4` and `RecvV6` into `UdpTransportFactory::Recv`
+- Merge `UdpChannelV6Rx` and `UdpChannelV4Rx` into `UdpChannelRx`..
+- Bind only a single dual-stack socket in UdpSocketFactory, instead of a pair of sockets.
+
+### Fixed
+- Reject malformed base64 keys instead of accepting them as all-zero keys.
+- Validate IPv4 checksums and total lengths against the full IHL-declared header.
+- Keep IPv4 fragments for different protocols in separate reassembly buffers.
+- Reject fragmented IPv4 packets that exceed the maximum packet length after reassembly.
+- Send persistent keepalive immediately on peer activation, instead of waiting for one full
+  interval. This matches wireguard-go and Linux kernel wireguard.
+
+
+## [0.8.1] - 2026-07-14
+### Added
+- Make the `UdpSocket::socket` method public, exposing the inner `tokio::net::UdpSocket`.
+
+### Fixed
+#### Windows
+- Exit when TUN read fails due to `ERROR_HANDLE_EOF`.
+
+
+## [0.8.0] - 2026-07-09
+### Added
+- `Device::suspend` and `Device::resume` to pause and resume all tunnel activity.
+  Suspending stops the timers, inbound, and outbound tasks (no keepalives, handshakes,
+  or data), while retaining peers and config. Resuming rebuilds the connection and
+  forces a fresh handshake. Intended for platforms such as iOS where I/O can be
+  cooperatively suspended for lower power use.
+
+### Changed
+- Replace `log` with `tracing`.
+
+### Removed
+- Remove `AsFd` implementation for `UdpSocket`.
+
+### Fixed
+- Do not update peer endpoint/roam on received cookie replies.
+  This change is made to be consistent with Linux kernel and wireguard-go.
+- Continue with IPv4-only UDP transport on Linux when IPv6 sockets are unavailable.
+
+
+## [0.7.2] - 2026-06-25
+### Added
+- Add `noise::TimerParams` for tuning WireGuard timers. This is useful for obfuscation, but note
+  that tweaking timers will cause the tunnel to deviate from the WireGuard spec.
+- Implement `AsRef<[u8]>` for `Packet<[u8]>`
+
+### Changed
+- Enlarge the anti-replay sliding window from 1024 to 8192 packets, matching the
+  Linux kernel and wireguard-go. Tolerates more packet reordering before dropping
+  legitimate packets. Costs ~7 KiB more memory per peer.
+- Bump minimum supported Rust version to 1.95.
+
+### Fixed
+- Add missing jitter for handshakes initiated due to not receiving any packets.
+- Passive keepalives were triggered by received keepalives, not just non-empty data packets. This
+  meant that two idling GotaTun peers could keep pinging each other with passive keepalives.
+- The passive keepalive timer was relative to the *last sent packet*. This meant that an idle tunnel
+  receiving a packet would instantly send a keepalive (instead of waiting for `KEEPALIVE-TIMEOUT`).
+- Do not send persistent keepalives if tunnel is active.
+- Propagate preshared-key (PSK) changes to the tunnel. Changing a peer's preshared key via
+  `DeviceWrite::modify_peer`/`update_peer` updated the stored config but not the noise state, so
+  handshakes kept using the old key. The new key now takes effect on the next handshake without
+  tearing down the live session, matching the Linux kernel and wireguard-go.
+
+### Security
+- Enforce the `Reject-After-Messages` limit on the transport data counter, so a
+  session is retired before its AEAD nonce can wrap and repeat.
+
+#### Linux
+- Fix a remotely triggerable denial of service in the `recvmmsg` receive path.
+  An oversized incoming UDP datagram (larger than the receive buffer) panicked
+  the receive task, halting all UDP reception. Both single datagrams and
+  GRO-coalesced segments were affected. The receive buffer now grows to fit
+  them instead.
+- Fix a bug in the validation of allowed IPs for incoming packets. Peers could
+  send packets with an IP belonging to another, if the allowed IPs of the second
+  was a subnet of the first.
+
+
 ## [0.7.1] - 2026-05-26
 ### Added
 - Re-export `tun` crate.

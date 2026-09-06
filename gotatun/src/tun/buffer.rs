@@ -76,10 +76,10 @@ impl BufferedIpSend {
             while let Some(packet) = rx.recv().await {
                 if let Err(e) = inner.send(packet).await {
                     if is_fatal_tun_error(&e) {
-                        log::error!("TUN device was deleted: {e}");
+                        tracing::error!("TUN device was deleted: {e}");
                         break;
                     }
-                    log::error!("Error sending IP packet: {e}");
+                    tracing::error!("Error sending IP packet: {e}");
                 }
             }
 
@@ -102,7 +102,7 @@ impl IpSend for BufferedIpSend {
         self.tx
             .send(packet)
             .await
-            .expect("receiver dropped after senders");
+            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
         Ok(())
     }
 }
@@ -156,10 +156,10 @@ impl<I: IpRecv> BufferedIpRecv<I> {
                     }
                     Err(e) => {
                         if is_fatal_tun_error(&e) {
-                            log::error!("TUN device was deleted: {e}");
+                            tracing::error!("TUN device was deleted: {e}");
                             break;
                         }
-                        log::error!("Error receiving IP packet: {e}");
+                        tracing::error!("Error receiving IP packet: {e}");
                     }
                 }
             }
@@ -209,6 +209,28 @@ fn is_fatal_tun_error(err: &io::Error) -> bool {
         Some(libc::EBADF) | Some(libc::EBADFD) | Some(libc::ENODEV)
     ) {
         return true;
+    }
+
+    #[cfg(windows)]
+    {
+        const ERROR_HANDLE_EOF: i32 = windows_sys::Win32::Foundation::ERROR_HANDLE_EOF as i32;
+
+        if err.raw_os_error() == Some(ERROR_HANDLE_EOF) {
+            return true;
+        }
+
+        // TODO: Propagate the underlying error from tun/wintun-bindings and remove this
+        #[cfg(feature = "tun")]
+        if let Some(ERROR_HANDLE_EOF) = err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<wintun_bindings::Error>())
+            .and_then(|e| match e {
+                wintun_bindings::Error::Io(io_err) => io_err.raw_os_error(),
+                _ => None,
+            })
+        {
+            return true;
+        }
     }
 
     matches!(

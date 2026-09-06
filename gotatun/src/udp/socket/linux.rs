@@ -21,7 +21,10 @@ use tokio::io::Interest;
 
 use crate::{
     packet::Packet,
-    udp::{UdpSend, check_send_max_number_of_packets, socket::UdpSocket},
+    udp::{
+        UdpSend,
+        socket::{UdpSocket, check_send_max_number_of_packets},
+    },
 };
 
 /// Max number of packets/messages for sendmmsg/recvmmsg
@@ -36,7 +39,7 @@ impl UdpSend for super::UdpSocket {
     type SendManyBuf = SendmmsgBuf;
 
     async fn send_to(&self, packet: Packet, target: SocketAddr) -> io::Result<()> {
-        tokio::net::UdpSocket::send_to(&self.inner, &packet, target).await?;
+        self.socket().send_to(&packet, target).await?;
         Ok(())
     }
 
@@ -47,7 +50,8 @@ impl UdpSend for super::UdpSocket {
     ) -> io::Result<()> {
         check_send_max_number_of_packets(MAX_PACKET_COUNT, packets)?;
 
-        let fd = self.inner.as_raw_fd();
+        let socket = self.socket();
+        let fd = socket.as_raw_fd();
 
         buf.targets.clear();
 
@@ -63,8 +67,7 @@ impl UdpSend for super::UdpSocket {
         let pkts = &packets_buf[..len];
         let mut packet_buf_start = 0;
         while packet_buf_start < len {
-            let result = self
-                .inner
+            let result = socket
                 .async_io(Interest::WRITABLE, || {
                     let mut multiheaders =
                         MultiHeaders::preallocate(pkts[packet_buf_start..].len(), None);
@@ -99,7 +102,7 @@ impl UdpSend for super::UdpSocket {
 
     #[cfg(target_os = "linux")]
     fn set_fwmark(&self, mark: u32) -> io::Result<()> {
-        setsockopt(&self.inner, sockopt::Mark, &mark)?;
+        setsockopt(self.socket(), sockopt::Mark, &mark)?;
         Ok(())
     }
 }
@@ -114,6 +117,7 @@ mod gro {
 
     use super::MAX_PACKET_COUNT;
     use crate::packet::{Packet, PacketBufPool};
+    use crate::udp::socket::map_src_addr;
     use crate::udp::{UdpRecv, socket::UdpSocket};
     use bytes::BytesMut;
     use nix::cmsg_space;
@@ -126,10 +130,6 @@ mod gro {
     pub struct RecvManyBuf {
         pub(crate) gro_bufs: Box<[BytesMut; MAX_PACKET_COUNT]>,
     }
-
-    // SAFETY: MultiHeaders contains pointers, but we only ever mutate data in
-    // [Self::recv_many_from]. This should be fine.
-    unsafe impl Send for RecvManyBuf {}
 
     impl Default for RecvManyBuf {
         fn default() -> Self {
@@ -150,8 +150,9 @@ mod gro {
             pool: &mut PacketBufPool,
         ) -> io::Result<(Packet, SocketAddr)> {
             let mut buf = pool.get();
-            let (n, src) = self.inner.recv_from(&mut buf).await?;
+            let (n, src) = self.socket().recv_from(&mut buf).await?;
             buf.truncate(n);
+            let src = self.map_src(src);
             Ok((buf, src))
         }
 
@@ -161,9 +162,11 @@ mod gro {
             pool: &mut PacketBufPool,
             packets: &mut Vec<(Packet, SocketAddr)>,
         ) -> io::Result<()> {
-            let fd = self.inner.as_raw_fd();
+            let socket = self.socket();
+            let fd = socket.as_raw_fd();
+            let map_ipv4_to_ipv6 = self.map_ipv4_to_ipv6;
 
-            self.inner
+            socket
                 .async_io(Interest::READABLE, move || {
                     // TODO: the CMSG space cannot be reused, so we must allocate new headers each
                     // time [ControlMessageOwned::UdpGroSegments(i32)] contains
@@ -196,14 +199,16 @@ mod gro {
 
                         let Some(source_addr) = result.address.as_ref().and_then(|addr| {
                             addr.as_sockaddr_in()
-                                .map(|addr| (*addr).into())
+                                .map(|&addr| SocketAddr::from(addr))
                                 .or_else(|| addr.as_sockaddr_in6().map(|addr| (*addr).into()))
                         }) else {
                             if cfg!(debug_assertions) {
-                                log::debug!("recvmmsg returned packet without source");
+                                tracing::debug!("recvmmsg returned packet without source");
                             }
                             continue;
                         };
+
+                        let source_addr = map_src_addr(map_ipv4_to_ipv6, source_addr);
 
                         // TODO: is this true? Under what circumstance can the cmsg buffer overflow?
                         let mut cmsgs = result.cmsgs().expect("we have allocated enough memory");
@@ -221,19 +226,23 @@ mod gro {
                             // Divide packet into GRO-sized segments and copy them into Packet bufs
                             for gro_segment in iov.chunks(gro_size) {
                                 let mut buf = pool.get();
+                                // Copy the segment into a packet buffer, growing the buffer if the
+                                // segment is larger than the pool's buffer size.
                                 // TODO: consider splitting the iov backing buffer into multiple
                                 // BytesMut to avoid copying the data here.
-                                buf[..gro_segment.len()].copy_from_slice(gro_segment);
-                                buf.truncate(gro_segment.len());
-
+                                buf.buf_mut().clear();
+                                buf.buf_mut().extend_from_slice(gro_segment);
                                 packets.push((buf, source_addr));
                             }
                         } else {
                             // Single packet
                             let size = result.bytes;
                             let mut buf = pool.get();
-                            buf[..size].copy_from_slice(&iov[..size]);
-                            buf.truncate(size);
+                            // Copy the datagram into a packet buffer, growing the buffer if the
+                            // datagram is larger than the pool's buffer size (reachable via IP
+                            // fragment reassembly, up to 64k).
+                            buf.buf_mut().clear();
+                            buf.buf_mut().extend_from_slice(&iov[..size]);
                             packets.push((buf, source_addr));
                         }
                     }
@@ -249,7 +258,7 @@ mod gro {
             // TODO: missing constants on Android
             use std::os::fd::AsFd;
             nix::sys::socket::setsockopt(
-                &self.inner.as_fd(),
+                &self.as_fd(),
                 nix::sys::socket::sockopt::UdpGroSegment,
                 &true,
             )?;
@@ -260,10 +269,10 @@ mod gro {
     #[cfg(test)]
     mod tests {
         use super::UdpSocket;
-        use crate::packet::PacketBufPool;
+        use crate::packet::{Packet, PacketBufPool};
         use crate::udp::socket::SockOpt;
         use crate::udp::{UdpRecv, UdpSend};
-        use std::net::Ipv6Addr;
+        use std::net::{Ipv6Addr, SocketAddr};
         use std::time::Duration;
 
         #[tokio::test]
@@ -298,6 +307,51 @@ mod gro {
             assert!(!packets.is_empty(), "expected at least one IPv6 packet");
             assert_eq!(packets[0].1, sender_addr);
         }
+
+        // A datagram larger than the pool buffer must be received in full by growing
+        // the target buffer, not dropped or truncated.
+        //
+        // Note: a single datagram is not GRO-coalesced, so this exercises the non-GRO
+        // receive branch. The GRO branch (segments larger than the buffer) is not
+        // covered here - UDP GRO does not engage on loopback.
+        #[tokio::test]
+        async fn recv_many_from_grows_for_oversized_datagram() {
+            let mut receiver =
+                UdpSocket::bind((Ipv6Addr::LOCALHOST, 0).into(), SockOpt::default()).unwrap();
+            receiver.enable_udp_gro().ok();
+            let recv_addr = receiver.local_addr().unwrap();
+
+            // 10000 bytes is larger than the 4096-byte pool buffer.
+            let payload = vec![0xABu8; 10_000];
+            let sender = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+            sender.send_to(&payload, recv_addr).unwrap();
+
+            let mut recv_pool = PacketBufPool::<4096>::new(1);
+            let mut recv_many_buf = <UdpSocket as UdpRecv>::RecvManyBuf::default();
+            let mut packets: Vec<(Packet, SocketAddr)> = Vec::new();
+
+            // The datagram is already buffered, so a single read returns it.
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                receiver.recv_many_from(&mut recv_many_buf, &mut recv_pool, &mut packets),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+            assert_eq!(packets.len(), 1, "expected exactly one packet");
+            let (packet, _) = &packets[0];
+            assert_eq!(
+                packet.len(),
+                payload.len(),
+                "oversized datagram must be received in full, not dropped or truncated"
+            );
+            assert_eq!(
+                &packet[..],
+                &payload[..],
+                "datagram must retain same content"
+            );
+        }
     }
 }
 
@@ -316,8 +370,9 @@ mod android {
             pool: &mut PacketBufPool,
         ) -> io::Result<(Packet, SocketAddr)> {
             let mut buf = pool.get();
-            let (n, src) = self.inner.recv_from(&mut buf).await?;
+            let (n, src) = self.socket().recv_from(&mut buf).await?;
             buf.truncate(n);
+            let src = self.map_src(src);
             Ok((buf, src))
         }
     }

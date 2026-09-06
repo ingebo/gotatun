@@ -12,7 +12,7 @@
 
 use ipnetwork::IpNetwork;
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 
 use crate::device::AllowedIps;
 #[cfg(feature = "daita")]
@@ -37,7 +37,6 @@ pub struct PeerState {
     pub(crate) tunnel: Tunn,
     pub(crate) endpoint: Endpoint,
     pub(crate) allowed_ips: AllowedIps<()>,
-    pub(crate) preshared_key: Option<[u8; 32]>,
 
     #[cfg(feature = "daita")]
     daita_settings: Option<DaitaSettings>,
@@ -50,14 +49,12 @@ impl PeerState {
         tunnel: Tunn,
         endpoint: Option<SocketAddr>,
         allowed_ips: &[IpNetwork],
-        preshared_key: Option<[u8; 32]>,
         #[cfg(feature = "daita")] daita_settings: Option<DaitaSettings>,
     ) -> PeerState {
         Self {
             tunnel,
             endpoint: Endpoint { addr: endpoint },
             allowed_ips: allowed_ips.iter().map(|ip| (ip, ())).collect(),
-            preshared_key,
             #[cfg(feature = "daita")]
             daita_settings,
             #[cfg(feature = "daita")]
@@ -70,8 +67,7 @@ impl PeerState {
         peer: &std::sync::Arc<tokio::sync::Mutex<PeerState>>,
         pool: packet::PacketBufPool,
         tun_rx_mtu: MtuWatcher,
-        udp_tx_v4: US,
-        udp_tx_v6: US,
+        udp_tx: US,
     ) -> Result<(), super::Error> {
         let mut peer_g = peer.lock().await;
         let Some(daita_settings) = peer_g.daita_settings.clone() else {
@@ -83,8 +79,7 @@ impl PeerState {
             daita_settings,
             std::sync::Arc::downgrade(peer),
             tun_rx_mtu,
-            udp_tx_v4,
-            udp_tx_v6,
+            udp_tx,
             pool,
         )?);
 
@@ -93,6 +88,11 @@ impl PeerState {
 
     pub fn update_timers(&mut self) -> Result<Option<WgKind>, WireGuardError> {
         self.tunnel.update_timers()
+    }
+
+    /// Drop all sessions and reset the tunnel, forcing a fresh handshake.
+    pub fn reset(&mut self) {
+        self.tunnel.reset();
     }
 
     #[cfg(feature = "daita")]
@@ -113,10 +113,6 @@ impl PeerState {
         self.endpoint.addr = Some(addr);
     }
 
-    pub fn is_allowed_ip<I: Into<IpAddr>>(&self, addr: I) -> bool {
-        self.allowed_ips.find(addr.into()).is_some()
-    }
-
     pub fn allowed_ips(&self) -> impl Iterator<Item = IpNetwork> + '_ {
         self.allowed_ips.iter().map(|((), network)| network)
     }
@@ -127,5 +123,9 @@ impl PeerState {
 
     pub fn persistent_keepalive(&self) -> Option<u16> {
         self.tunnel.persistent_keepalive()
+    }
+
+    pub fn preshared_key(&self) -> Option<[u8; 32]> {
+        self.tunnel.preshared_key()
     }
 }

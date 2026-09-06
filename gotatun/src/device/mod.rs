@@ -30,13 +30,14 @@ use builder::Nul;
 use futures::TryFutureExt;
 use std::collections::HashMap;
 use std::io::{self};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
 use std::ops::BitOrAssign;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::join;
 use tokio::sync::RwLock;
 use tokio::sync::{Mutex, watch};
+use tracing::{Level, instrument};
 
 use crate::noise::errors::WireGuardError;
 use crate::noise::handshake::parse_handshake_anon;
@@ -67,6 +68,10 @@ const MAX_PACKET_BUFS: usize = 4000;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// Multiple peers have the same public key
+    #[error("Multiple peers have the same public key")]
+    DuplicatePeer,
+
     /// I/O error
     #[error("i/o error: {0}")]
     IoError(#[from] io::Error),
@@ -128,6 +133,12 @@ pub(crate) struct DeviceState<T: DeviceTransports> {
     udp_factory: T::UdpTransportFactory,
     connection: Option<Connection<T>>,
 
+    /// Whether the device has been suspended via [`Device::suspend`].
+    ///
+    /// While suspended, the [`Connection`] (and all its tasks) is torn down so no
+    /// traffic flows, but peers, keys, and config are retained for [`Device::resume`].
+    suspended: bool,
+
     /// The task that responds to API requests.
     api: Option<Task>,
 
@@ -137,16 +148,12 @@ pub(crate) struct DeviceState<T: DeviceTransports> {
 }
 
 pub(crate) struct Connection<T: DeviceTransports> {
-    udp4: <T::UdpTransportFactory as UdpTransportFactory>::SendV4,
-    udp6: <T::UdpTransportFactory as UdpTransportFactory>::SendV6,
+    udp: <T::UdpTransportFactory as UdpTransportFactory>::Send,
 
     listen_port: Option<u16>,
 
     /// The task that reads IPv4 traffic from the UDP socket.
-    incoming_ipv4: Task,
-
-    /// The task that reads IPv6 traffic from the UDP socket.
-    incoming_ipv6: Task,
+    incoming: Task,
 
     /// The task that handles keepalives/heartbeats/etc.
     timers: Task,
@@ -156,16 +163,27 @@ pub(crate) struct Connection<T: DeviceTransports> {
 }
 
 impl<T: DeviceTransports> Connection<T> {
+    #[instrument(level = Level::TRACE, skip_all, ret)]
     pub async fn set_up(device_arc: Arc<RwLock<DeviceState<T>>>) -> Result<(), Error> {
         let mut device = device_arc.write().await;
-        let pool = PacketBufPool::new(MAX_PACKET_BUFS);
+
+        // While suspended, no connection may be brought up: a reconfiguration
+        // (adding a peer, changing the key/port, a UAPI `set=1`, ...) must not
+        // silently resume the tunnel. The config change is still applied to
+        // `DeviceState`; [`Device::resume`] brings the connection up afterwards
+        // with the latest config.
+        if device.suspended {
+            return Ok(());
+        }
+
+        let pool = PacketBufPool::new_lazy(MAX_PACKET_BUFS);
 
         // clean up existing connection
         if let Some(conn) = device.connection.take() {
             conn.stop().await;
         }
 
-        let (udp4_tx, udp4_rx, udp6_tx, udp6_rx) = device.open_listen_socket().await?;
+        let (udp_tx, udp_rx) = device.open_listen_socket().await?;
         let (buffered_ip_tx, buffered_ip_rx) = crate::tun::buffer::channel(
             MAX_PACKET_BUFS,
             pool.clone(),
@@ -174,11 +192,9 @@ impl<T: DeviceTransports> Connection<T> {
         )
         .await;
 
-        let buffered_udp_tx_v4 = BufferedUdpSend::new(MAX_PACKET_BUFS, udp4_tx.clone());
-        let buffered_udp_tx_v6 = BufferedUdpSend::new(MAX_PACKET_BUFS, udp6_tx.clone());
+        let buffered_udp_tx = BufferedUdpSend::new(MAX_PACKET_BUFS, udp_tx.clone());
 
-        let buffered_udp_rx_v4 = BufferedUdpReceive::new(MAX_PACKET_BUFS, udp4_rx, pool.clone());
-        let buffered_udp_rx_v6 = BufferedUdpReceive::new(MAX_PACKET_BUFS, udp6_rx, pool.clone());
+        let buffered_udp_rx = BufferedUdpReceive::new(MAX_PACKET_BUFS, udp_rx, pool.clone());
 
         // Start DAITA/hooks tasks
         #[cfg(feature = "daita")]
@@ -187,8 +203,7 @@ impl<T: DeviceTransports> Connection<T> {
                 peer_arc,
                 pool.clone(),
                 device.tun_rx_mtu.clone(),
-                buffered_udp_tx_v4.clone(),
-                buffered_udp_tx_v6.clone(),
+                buffered_udp_tx.clone(),
             )
             .await?;
         }
@@ -210,38 +225,22 @@ impl<T: DeviceTransports> Connection<T> {
             DeviceState::handle_outgoing(
                 Arc::downgrade(&device_arc),
                 buffered_ip_rx,
-                buffered_udp_tx_v4.clone(),
-                buffered_udp_tx_v6.clone(),
+                buffered_udp_tx.clone(),
                 pool.clone(),
             )
             .map_err(register_fatal_error.clone()),
         );
         let timers = Task::spawn(
             "handle_timers",
-            DeviceState::handle_timers(
-                Arc::downgrade(&device_arc),
-                buffered_udp_tx_v4.clone(),
-                buffered_udp_tx_v6.clone(),
-            ),
+            DeviceState::handle_timers(Arc::downgrade(&device_arc), buffered_udp_tx.clone()),
         );
-        let incoming_ipv4 = Task::spawn(
-            "handle_incoming ipv4",
+        let incoming = Task::spawn(
+            "handle_incoming",
             DeviceState::handle_incoming(
                 Arc::downgrade(&device_arc),
                 buffered_ip_tx.clone(),
-                buffered_udp_tx_v4,
-                buffered_udp_rx_v4,
-                pool.clone(),
-            )
-            .map_err(register_fatal_error.clone()),
-        );
-        let incoming_ipv6 = Task::spawn(
-            "handle_incoming ipv6",
-            DeviceState::handle_incoming(
-                Arc::downgrade(&device_arc),
-                buffered_ip_tx,
-                buffered_udp_tx_v6,
-                buffered_udp_rx_v6,
+                buffered_udp_tx,
+                buffered_udp_rx,
                 pool.clone(),
             )
             .map_err(register_fatal_error.clone()),
@@ -249,11 +248,9 @@ impl<T: DeviceTransports> Connection<T> {
 
         debug_assert!(device.connection.is_none());
         device.connection = Some(Connection {
-            listen_port: udp4_tx.local_addr()?.map(|sa| sa.port()),
-            udp4: udp4_tx,
-            udp6: udp6_tx,
-            incoming_ipv4,
-            incoming_ipv6,
+            listen_port: udp_tx.local_addr()?.map(|sa| sa.port()),
+            udp: udp_tx,
+            incoming,
             timers,
             outgoing,
         });
@@ -269,7 +266,7 @@ impl<T: DeviceTransports> Device<T> {
     }
 
     async fn stop_inner(device: Arc<RwLock<DeviceState<T>>>) {
-        log::debug!("Stopping device");
+        tracing::debug!("Stopping device");
 
         let mut device = device.write().await;
 
@@ -280,6 +277,68 @@ impl<T: DeviceTransports> Device<T> {
         if let Some(connection) = device.connection.take() {
             connection.stop().await;
         }
+    }
+
+    /// Suspend the device, stopping all tunnel activity.
+    ///
+    /// This tears down the connection and all its background tasks (timers,
+    /// inbound, and outbound I/O), so no keepalives, handshakes, or data packets are
+    /// sent or received. Peers, keys, and configuration are retained, and the device
+    /// can be brought back with [`Device::resume`].
+    ///
+    /// This is primarily intended for platforms such as iOS, where the host process
+    /// may be suspended by the system: an explicit suspend stops the timers (whose
+    /// clock keeps advancing while suspended) from waking the process and flooding
+    /// the link on resume.
+    ///
+    /// Calling this on an already-suspended device is a no-op.
+    pub async fn suspend(&self) {
+        tracing::debug!("Suspending device");
+
+        let mut device = self.inner.write().await;
+
+        if device.suspended {
+            return;
+        }
+
+        if let Some(connection) = device.connection.take() {
+            connection.stop().await;
+        }
+
+        device.suspended = true;
+    }
+
+    /// Resume a device that was suspended with [`Device::suspend`].
+    ///
+    /// This rebuilds the connection (rebinding sockets and respawning tasks).
+    /// Existing sessions are cleared first, so the tunnel performs a fresh handshake
+    /// rather than reusing a stale session.
+    ///
+    /// Calling this on a device that is not suspended is a no-op.
+    pub async fn resume(&self) -> Result<(), Error> {
+        tracing::debug!("Resuming device");
+
+        {
+            let mut device = self.inner.write().await;
+
+            if !device.suspended {
+                return Ok(());
+            }
+
+            // Force a fresh handshake on resume by dropping any existing sessions.
+            for peer in device.peers.values() {
+                peer.lock().await.reset();
+            }
+
+            device.suspended = false;
+
+            // Nothing to bring up if the device has no peers (and therefore no key).
+            if device.peers.is_empty() {
+                return Ok(());
+            }
+        }
+
+        Connection::set_up(self.inner.clone()).await
     }
 
     /// Wait until an unrecoverable error occurs.
@@ -294,7 +353,7 @@ impl<T: DeviceTransports> Device<T> {
 impl<T: DeviceTransports> Drop for Device<T> {
     fn drop(&mut self) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            log::warn!("Failed to get tokio runtime handle");
+            tracing::warn!("Failed to get tokio runtime handle");
             return;
         };
         let device = self.inner.clone();
@@ -331,7 +390,7 @@ impl<T: DeviceTransports> DeviceState<T> {
             self.peers_by_ip
                 .remove(&|p: &Arc<Mutex<PeerState>>| Arc::ptr_eq(&peer, p));
 
-            log::info!("Peer removed");
+            tracing::info!("Peer removed");
 
             Some(peer)
         } else {
@@ -353,7 +412,7 @@ impl<T: DeviceTransports> DeviceState<T> {
             self.peers_by_ip.insert(addr, cidr, Arc::clone(&peer));
         }
 
-        log::info!("Peer added");
+        tracing::info!("Peer added");
     }
 
     fn create_peer(&mut self, peer_builder: Peer) -> PeerState {
@@ -367,7 +426,7 @@ impl<T: DeviceTransports> DeviceState<T> {
             .expect("Setting private key creates rate limiter")
             .clone();
 
-        let tunn = Tunn::new(
+        let mut tunn = Tunn::new(
             device_key_pair.0.clone(),
             peer_builder.public_key,
             peer_builder.preshared_key,
@@ -376,11 +435,14 @@ impl<T: DeviceTransports> DeviceState<T> {
             rate_limiter,
         );
 
+        if let Some(timer_params) = peer_builder.danger_timer_params {
+            tunn.dangerously_set_timer_params(timer_params);
+        }
+
         PeerState::new(
             tunn,
             peer_builder.endpoint,
             peer_builder.allowed_ips.as_slice(),
-            peer_builder.preshared_key,
             #[cfg(feature = "daita")]
             peer_builder.daita_settings,
         )
@@ -400,26 +462,23 @@ impl<T: DeviceTransports> DeviceState<T> {
         &mut self,
     ) -> Result<
         (
-            <T::UdpTransportFactory as UdpTransportFactory>::SendV4,
-            <T::UdpTransportFactory as UdpTransportFactory>::RecvV4,
-            <T::UdpTransportFactory as UdpTransportFactory>::SendV6,
-            <T::UdpTransportFactory as UdpTransportFactory>::RecvV6,
+            <T::UdpTransportFactory as UdpTransportFactory>::Send,
+            <T::UdpTransportFactory as UdpTransportFactory>::Recv,
         ),
         Error,
     > {
         let params = UdpTransportFactoryParams {
-            addr_v4: Ipv4Addr::UNSPECIFIED,
-            addr_v6: Ipv6Addr::UNSPECIFIED,
+            addr: None,
             port: self.port,
             #[cfg(target_os = "linux")]
             fwmark: self.fwmark,
         };
-        let ((udp4_tx, udp4_rx), (udp6_tx, udp6_rx)) = self
+        let (udp_tx, udp_rx) = self
             .udp_factory
             .bind(&params)
             .await
             .map_err(|e| Error::Bind(e, params))?;
-        Ok((udp4_tx, udp4_rx, udp6_tx, udp6_rx))
+        Ok((udp_tx, udp_rx))
     }
 
     async fn set_key(&mut self, private_key: x25519::StaticSecret) -> Reconfigure {
@@ -453,8 +512,7 @@ impl<T: DeviceTransports> DeviceState<T> {
         self.fwmark = Some(mark);
 
         if let Some(conn) = &mut self.connection {
-            conn.udp4.set_fwmark(mark)?;
-            conn.udp6.set_fwmark(mark)?;
+            conn.udp.set_fwmark(mark)?;
         }
 
         // // Then on all currently connected sockets
@@ -494,10 +552,9 @@ impl<T: DeviceTransports> DeviceState<T> {
         peers_by_idx.lock().insert(sender_idx, Arc::clone(peer));
     }
 
-    async fn handle_timers(device: Weak<RwLock<Self>>, udp4: impl UdpSend, udp6: impl UdpSend) {
+    #[instrument(level = Level::TRACE, skip_all)]
+    async fn handle_timers(device: Weak<RwLock<Self>>, udp: impl UdpSend) {
         loop {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-
             let Some(device) = device.upgrade() else {
                 break;
             };
@@ -532,24 +589,21 @@ impl<T: DeviceTransports> DeviceState<T> {
 
                         // NOTE: we don't bother with triggering TunnelRecv DAITA events here.
 
-                        match endpoint_addr {
-                            SocketAddr::V4(_) => {
-                                udp4.send_to(packet.into(), endpoint_addr).await.ok()
-                            }
-                            SocketAddr::V6(_) => {
-                                udp6.send_to(packet.into(), endpoint_addr).await.ok()
-                            }
-                        };
+                        let _ = udp.send_to(packet.into(), endpoint_addr).await;
                     }
                     Ok(None) => {}
                     Err(WireGuardError::ConnectionExpired) => {}
-                    Err(e) => log::error!("Timer error = {e:?}: {e:?}"),
+                    Err(e) => tracing::error!("Timer error = {e:?}: {e:?}"),
                 }
             }
+
+            drop(device);
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
     /// Read from UDP socket, decapsulate, write to tunnel device
+    #[instrument(level = Level::TRACE, skip_all)]
     async fn handle_incoming(
         device: Weak<RwLock<Self>>,
         mut tun_tx: impl IpSend,
@@ -575,7 +629,7 @@ impl<T: DeviceTransports> DeviceState<T> {
                 Err(TunnResult::WriteToNetwork(WgKind::CookieReply(cookie))) => {
                     // Note: Cookies should not affect counters.
                     if let Err(_err) = udp_tx.send_to(cookie.into(), addr).await {
-                        log::trace!("udp.send_to failed");
+                        tracing::trace!("udp.send_to failed");
                         break;
                     }
                     continue;
@@ -620,8 +674,8 @@ impl<T: DeviceTransports> DeviceState<T> {
 
             match tunnel.handle_incoming_packet(parsed_packet) {
                 TunnResult::Done => {
-                    // Update the peer endpoint if we received any authenticated packet
-                    peer.set_endpoint(addr);
+                    // Don't update the peer endpoint on cookie replies, for consistency
+                    // with both the Linux kernel and wireguard-go.
                 }
                 TunnResult::Err(_) => continue,
                 // Flush pending queue
@@ -641,7 +695,7 @@ impl<T: DeviceTransports> DeviceState<T> {
 
                     for packet in packets {
                         if let Err(_err) = udp_tx.send_to(packet.into(), addr).await {
-                            log::trace!("udp.send_to failed");
+                            tracing::trace!("udp.send_to failed");
                             break;
                         }
                     }
@@ -670,15 +724,21 @@ impl<T: DeviceTransports> DeviceState<T> {
                         continue;
                     };
 
-                    // check whether `peer` is allowed to send us packets from `source`
+                    // Only accept the incoming packet if an outgoing packet to the source IP address
+                    // would be routed to the same peer. This is determined by the most specific
+                    // matching allowed IP range on the device.
                     let (source, packet): (IpAddr, _) = packet.either(
                         |ipv4| (ipv4.header.source().into(), ipv4.into()),
                         |ipv6| (ipv6.header.source().into(), ipv6.into()),
                     );
-                    if !peer.is_allowed_ip(source) {
+                    let routed_to_this_peer = device_guard
+                        .peers_by_ip
+                        .find(source)
+                        .is_some_and(|owner| Arc::ptr_eq(owner, &peer_arc));
+                    if !routed_to_this_peer {
                         if cfg!(debug_assertions) {
                             let unspecified = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into();
-                            log::warn!(
+                            tracing::warn!(
                                 "peer at {} is not allowed to send us packets from: {source}",
                                 peer.endpoint().addr.unwrap_or(unspecified)
                             );
@@ -687,7 +747,7 @@ impl<T: DeviceTransports> DeviceState<T> {
                     }
 
                     if let Err(e) = tun_tx.send(packet).await {
-                        log::trace!("buffered_tun_send.send failed");
+                        tracing::trace!("buffered_tun_send.send failed");
                         return Err(Error::IoError(e));
                     }
                 }
@@ -698,11 +758,11 @@ impl<T: DeviceTransports> DeviceState<T> {
     }
 
     /// Read from tunnel device, encapsulate, and write to UDP socket for the corresponding peer
+    #[instrument(level = Level::TRACE, skip_all)]
     async fn handle_outgoing(
         device: Weak<RwLock<Self>>,
         mut tun_rx: impl IpRecv,
-        udp4: impl UdpSend,
-        udp6: impl UdpSend,
+        udp: impl UdpSend,
         mut packet_pool: PacketBufPool,
     ) -> Result<(), Error> {
         let mut tun_mtu = {
@@ -717,7 +777,7 @@ impl<T: DeviceTransports> DeviceState<T> {
             let packets = match tun_rx.recv(&mut packet_pool).await {
                 Ok(packets) => packets,
                 Err(e) => {
-                    log::error!("Unexpected error on tun interface: {e:?}");
+                    tracing::error!("Unexpected error on tun interface: {e:?}");
                     return Err(Error::IoError(e));
                 }
             };
@@ -736,7 +796,7 @@ impl<T: DeviceTransports> DeviceState<T> {
 
                 let Some(peer_arc) = device_guard.peers_by_ip.find(dst_addr).cloned() else {
                     if cfg!(debug_assertions) {
-                        log::trace!("Dropping packet with no routable peer");
+                        tracing::trace!("Dropping packet with no routable peer");
                     }
 
                     // Drop packet if no peer has allowed IPs for destination
@@ -750,7 +810,7 @@ impl<T: DeviceTransports> DeviceState<T> {
                     // whitepaper: If [peer_addr] matches no peer, it is dropped, and the sender is
                     // informed by a standard ICMP “no route to host” packet, as well as returning
                     // -ENOKEY to user space.
-                    log::error!("No endpoint");
+                    tracing::error!("No endpoint");
                     continue;
                 };
 
@@ -788,12 +848,7 @@ impl<T: DeviceTransports> DeviceState<T> {
                 drop(peer); // release lock
                 drop(device_guard);
 
-                let result = match peer_addr {
-                    SocketAddr::V4(..) => udp4.send_to(packet, peer_addr).await,
-                    SocketAddr::V6(..) => udp6.send_to(packet, peer_addr).await,
-                };
-
-                if result.is_err() {
+                if udp.send_to(packet, peer_addr).await.is_err() {
                     break;
                 }
             }
@@ -804,21 +859,14 @@ impl<T: DeviceTransports> DeviceState<T> {
 impl<T: DeviceTransports> Connection<T> {
     async fn stop(self) {
         let Self {
-            udp4,
-            udp6,
+            udp,
             listen_port: _,
-            incoming_ipv4,
-            incoming_ipv6,
+            incoming,
             timers,
             outgoing,
         } = self;
-        drop((udp4, udp6));
+        drop(udp);
 
-        join!(
-            incoming_ipv4.stop(),
-            incoming_ipv6.stop(),
-            timers.stop(),
-            outgoing.stop(),
-        );
+        join!(incoming.stop(), timers.stop(), outgoing.stop(),);
     }
 }

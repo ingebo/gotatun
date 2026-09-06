@@ -45,6 +45,7 @@ use eyre::{Context, bail, eyre};
 use libc::EINVAL;
 #[cfg(unix)]
 use nix::unistd::{Gid, Uid};
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::str::FromStr;
@@ -84,7 +85,7 @@ impl UapiClient {
     /// Returns a [`Response`] with `errno != 0` if the request fails.
     pub async fn send(&self, request: impl Into<Request>) -> eyre::Result<Response> {
         let request = request.into();
-        log::trace!("Handling API request: {request:?}");
+        tracing::trace!("Handling API request: {request:?}");
         let (response_tx, response_rx) = oneshot::channel();
         self.tx
             .send((request, response_tx))
@@ -92,7 +93,7 @@ impl UapiClient {
             .map_err(|_| eyre!("Channel closed"))?;
         response_rx
             .await
-            .inspect(|response| log::trace!("Sending API response: {response:?}"))
+            .inspect(|response| tracing::trace!("Sending API response: {response:?}"))
             .map_err(|_| eyre!("Channel closed"))
     }
 
@@ -104,14 +105,14 @@ impl UapiClient {
     /// Returns a [`Response`] with `errno != 0` if the request fails.
     pub fn send_sync(&self, request: impl Into<Request>) -> eyre::Result<Response> {
         let request = request.into();
-        log::trace!("Handling API request: {request:?}");
+        tracing::trace!("Handling API request: {request:?}");
         let (response_tx, response_rx) = oneshot::channel();
         self.tx
             .blocking_send((request, response_tx))
             .map_err(|_| eyre!("Channel closed"))?;
         response_rx
             .blocking_recv()
-            .inspect(|response| log::trace!("Sending API response: {response:?}"))
+            .inspect(|response| tracing::trace!("Sending API response: {response:?}"))
             .map_err(|_| eyre!("Channel closed"))
     }
 }
@@ -164,10 +165,10 @@ impl UapiServer {
         let api_listener =
             UnixListener::bind(&path).map_err(|e| eyre!("Failed to bind unix socket: {e}"))?;
 
-        if uid.is_some() || gid.is_some() {
-            if let Err(err) = nix::unistd::chown(std::path::Path::new(&path), uid, gid) {
-                log::warn!("Failed to change owner of UDS: {err}");
-            }
+        if (uid.is_some() || gid.is_some())
+            && let Err(err) = nix::unistd::chown(std::path::Path::new(&path), uid, gid)
+        {
+            tracing::warn!("Failed to change owner of UDS: {err}");
         }
 
         let (tx, rx) = UapiServer::new();
@@ -178,7 +179,7 @@ impl UapiServer {
                     break;
                 };
 
-                log::info!("New UAPI connection on unix socket");
+                tracing::info!("New UAPI connection on unix socket");
 
                 let client = tx.clone();
                 tokio::spawn(async move {
@@ -218,20 +219,20 @@ impl UapiServer {
                 let server = match server {
                     Ok(s) => s,
                     Err(e) => {
-                        log::error!("Failed to create named pipe: {e}");
+                        tracing::error!("Failed to create named pipe: {e}");
                         break;
                     }
                 };
                 match server.connect().await {
                     Ok(()) => {}
                     Err(e) => {
-                        log::error!("Failed to accept named pipe connection: {e}");
+                        tracing::error!("Failed to accept named pipe connection: {e}");
                         break;
                     }
                 }
                 first = false;
 
-                log::debug!("New UAPI connection on named pipe");
+                tracing::debug!("New UAPI connection on named pipe");
 
                 let client = tx.clone();
                 tokio::spawn(async move {
@@ -287,10 +288,10 @@ async fn run_uapi_protocol(
         let line = match reader.next_line().await {
             Ok(Some(line)) => line,
             Ok(None) | Err(_) => {
-                if !buf.is_empty() {
-                    if let Err(e) = dispatch_request(&client, &mut w, &buf).await {
-                        log::error!("Failed to handle UAPI request: {e:#}");
-                    }
+                if !buf.is_empty()
+                    && let Err(e) = dispatch_request(&client, &mut w, &buf).await
+                {
+                    tracing::error!("Failed to handle UAPI request: {e:#}");
                 }
                 return;
             }
@@ -309,7 +310,7 @@ async fn run_uapi_protocol(
         }
 
         if let Err(e) = dispatch_request(&client, &mut w, &buf).await {
-            log::error!("Failed to handle UAPI request: {e:#}");
+            tracing::error!("Failed to handle UAPI request: {e:#}");
             return;
         }
 
@@ -332,7 +333,7 @@ async fn dispatch_request(
 
     let response_str = format!("{response}\n");
     if let Err(e) = w.write_all(response_str.as_bytes()).await {
-        log::error!("Failed to write API response: {e}");
+        tracing::error!("Failed to write API response: {e}");
     }
 
     Ok(())
@@ -346,10 +347,10 @@ fn run_uapi_protocol_sync(client: UapiClient, r: impl Read, mut w: impl Write) {
 
     for line in r.lines() {
         let Ok(line) = line else {
-            if !buf.is_empty() {
-                if let Err(e) = dispatch_request_sync(&client, &mut w, &buf) {
-                    log::error!("Failed to handle UAPI request: {e:#}");
-                }
+            if !buf.is_empty()
+                && let Err(e) = dispatch_request_sync(&client, &mut w, &buf)
+            {
+                tracing::error!("Failed to handle UAPI request: {e:#}");
             }
             return;
         };
@@ -365,7 +366,7 @@ fn run_uapi_protocol_sync(client: UapiClient, r: impl Read, mut w: impl Write) {
         }
 
         if let Err(e) = dispatch_request_sync(&client, &mut w, &buf) {
-            log::error!("Failed to handle UAPI request: {e:#}");
+            tracing::error!("Failed to handle UAPI request: {e:#}");
             return;
         }
 
@@ -381,7 +382,7 @@ fn dispatch_request_sync(client: &UapiClient, w: &mut impl Write, s: &str) -> ey
     };
 
     if let Err(e) = writeln!(w, "{response}") {
-        log::error!("Failed to write API response: {e}");
+        tracing::error!("Failed to write API response: {e}");
     }
 
     Ok(())
@@ -397,7 +398,7 @@ impl Debug for UapiServer {
 fn create_sock_dir() -> eyre::Result<()> {
     match std::fs::create_dir(SOCK_DIR) {
         Ok(_) => {
-            log::info!("Created socket directory at {SOCK_DIR}");
+            tracing::info!("Created socket directory at {SOCK_DIR}");
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             // Directory already exists, which is fine
@@ -435,7 +436,7 @@ impl<T: DeviceTransports> DeviceState<T> {
                             Ok(()) => Response::Set(response),
                             Err(err) => {
                                 // TODO: error message
-                                log::error!("Failed to set up stuff: {err}");
+                                tracing::error!("Failed to set up stuff: {err}");
                                 // TODO: response code
                                 Response::Set(SetResponse { errno: EINVAL })
                             }
@@ -501,7 +502,7 @@ async fn on_api_get(_: Get, d: &DeviceState<impl DeviceTransports>) -> GetRespon
             peer: Peer {
                 public_key: KeyBytes(*public_key.as_bytes()),
                 preshared_key: peer
-                    .preshared_key
+                    .preshared_key()
                     .map(|key| command::SetUnset::Set(KeyBytes(key))),
                 endpoint,
                 persistent_keepalive_interval: peer.persistent_keepalive(),
@@ -552,21 +553,18 @@ async fn on_api_set(
     set: Set,
     device: &mut DeviceState<impl DeviceTransports>,
 ) -> (SetResponse, Reconfigure) {
+    if let Err(errno) = validate_set(&set) {
+        return (SetResponse { errno }, Reconfigure::No);
+    }
+
     let Set {
         private_key,
         listen_port,
         fwmark,
         replace_peers,
-        protocol_version,
+        protocol_version: _,
         peers,
     } = set;
-
-    if let Some(protocol_version) = protocol_version
-        && protocol_version != "1"
-    {
-        log::warn!("Invalid API protocol version: {protocol_version}");
-        return (SetResponse { errno: EINVAL }, Reconfigure::No);
-    }
 
     let mut reconfigure: Reconfigure = Reconfigure::No;
 
@@ -643,7 +641,7 @@ async fn on_api_set(
 
                 crate::device::Peer {
                     public_key,
-                    preshared_key: peer.preshared_key,
+                    preshared_key: peer.preshared_key(),
                     endpoint: peer.endpoint().addr,
                     keepalive: peer.persistent_keepalive(),
                     allowed_ips: if replace_allowed_ips {
@@ -654,6 +652,7 @@ async fn on_api_set(
                     },
                     #[cfg(feature = "daita")]
                     daita_settings: peer.daita_settings().cloned(),
+                    danger_timer_params: Some(peer.tunnel.timer_params().clone()),
                 }
             }
         };
@@ -700,6 +699,44 @@ async fn on_api_set(
     }
 
     (SetResponse { errno: 0 }, reconfigure)
+}
+
+fn validate_set(set: &Set) -> Result<(), i32> {
+    if let Some(protocol_version) = &set.protocol_version
+        && protocol_version != "1"
+    {
+        tracing::warn!("Invalid API protocol version: {protocol_version}");
+        return Err(EINVAL);
+    }
+
+    let mut public_keys = HashSet::with_capacity(set.peers.len());
+    if set
+        .peers
+        .iter()
+        .any(|peer| !public_keys.insert(peer.peer.public_key.0))
+    {
+        tracing::warn!("A peer public key was specified more than once");
+        return Err(EINVAL);
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EINVAL, validate_set};
+    use crate::{device::uapi::command::SetPeer, serialization::KeyBytes};
+
+    #[test]
+    fn rejects_duplicate_peer_public_keys() {
+        let public_key = KeyBytes([1; 32]);
+        let set = super::Set {
+            peers: vec![SetPeer::new(public_key.0), SetPeer::new(public_key.0)],
+            ..Default::default()
+        };
+
+        assert_eq!(validate_set(&set), Err(EINVAL));
+    }
 }
 
 #[cfg(windows)]
