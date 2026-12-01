@@ -1,8 +1,8 @@
 # wg-multipath fork
 
 This branch merges upstream GotaTun releases and retains a larger WireGuard
-replay window for fiber/mobile aggregation. Current upstream baseline: **v0.10.1**
-(`9524864ca74ec25db6ffccfaa9e2a861a72e6f5d`).
+replay window for fiber/mobile aggregation. Current upstream baseline: **v0.10.3**
+(`c541472b40ec489ba7bdfd048512e89e556c7a3c`).
 
 The changes in `gotatun/src/noise/session.rs` are intentionally small:
 

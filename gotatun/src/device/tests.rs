@@ -20,6 +20,7 @@ use tokio::{
 };
 use zerocopy::IntoBytes;
 
+use crate::noise::TimerParams;
 use crate::noise::index_table::IndexTable;
 use crate::packet::{Ip, Packet};
 
@@ -85,7 +86,7 @@ async fn one_keepalive() {
     .await
 }
 
-/// Assert that all WgData packets lenghts are a multiple of 16.
+/// Assert that all WgData packets lengths are a multiple of 16.
 #[tokio::test]
 #[test_log::test]
 async fn wg_data_length_is_x16() {
@@ -308,6 +309,34 @@ async fn update_peer_preshared_key_reaches_tunnel() {
         advance_mock_clock();
     })
     .await;
+}
+
+/// Ensures setting a peer's timer params via Device::modify_peer propagates into its noise state,
+/// and that clearing them restores the defaults
+#[tokio::test]
+#[test_log::test]
+async fn modify_peer_timer_params_reach_tunnel() {
+    let (_alice, mut bob, _eve) = mock::device_pair().await;
+    let peer = get_first_and_only_peer(&bob).await;
+    assert_eq!(peer.danger_timer_params, Some(TimerParams::default()));
+
+    let timer_params = TimerParams {
+        keepalive_timeout: Duration::from_secs(3)..=Duration::from_secs(5),
+        ..TimerParams::default()
+    };
+    for expected in [Some(timer_params.clone()), None] {
+        let updated = bob
+            .device
+            .modify_peer(&peer.public_key, |peer_mut| {
+                peer_mut.dangerously_set_timer_params(expected.clone());
+            })
+            .await
+            .expect("modify_peer should succeed");
+        assert!(updated, "peer update should affect an existing peer");
+
+        let peer = get_first_and_only_peer(&bob).await;
+        assert_eq!(peer.danger_timer_params, Some(expected.unwrap_or_default()),);
+    }
 }
 
 /// The number of packets we send through the tunnel
@@ -604,7 +633,7 @@ async fn test_device_pair(eavesdrop: impl AsyncFnOnce(MockEavesdropper) + Send) 
     let eavesdrop = async {
         select! {
             _ = eavesdrop(eve) => {}
-            _ = sleep(Duration::from_secs(1)) => panic!("eavesdrop timeout"),
+            _ = sleep(Duration::from_secs(10)) => panic!("eavesdrop timeout"),
         }
     };
 
@@ -633,7 +662,7 @@ async fn test_device_pair(eavesdrop: impl AsyncFnOnce(MockEavesdropper) + Send) 
             _ = wait_for_packets => {},
             _ = send_packets => unreachable!(),
             _ = alice.app_rx.recv() => panic!("no data is sent from bob to alice"),
-            _ = sleep(Duration::from_secs(1)) => panic!("timeout"),
+            _ = sleep(Duration::from_secs(10)) => panic!("timeout"),
         }
 
         // Shut down alice and bob after `wait_for_packets`
